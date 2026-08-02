@@ -12,7 +12,6 @@ function tokenize(s: string): string[] {
   while (i < s.length) {
     while (i < s.length && /\s/.test(s[i])) i++
     if (i >= s.length) break
-
     let buf = ''
     while (i < s.length && !/\s/.test(s[i])) {
       const c = s[i]

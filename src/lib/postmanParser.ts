@@ -8,7 +8,14 @@ export interface PostmanRequest {
 }
 
 interface PMHeader { key: string; value: string; disabled?: boolean }
-interface PMUrl { raw?: string; protocol?: string; host?: string[]; path?: string[] }
+interface PMUrl {
+  raw?: string
+  protocol?: string
+  host?: string[]
+  port?: string
+  path?: string[]
+  query?: Array<{ key: string; value: string; disabled?: boolean }>
+}
 interface PMBody {
   mode?: string
   raw?: string
@@ -28,11 +35,15 @@ interface PMItem {
   item?: PMItem[]
 }
 
-export function flattenItems(items: PMItem[], folder = ''): Array<{ name: string; request: PMRequest; folder: string }> {
+/** Deeper than any real collection — guards a crafted/corrupt file from blowing the stack. */
+const MAX_NEST_DEPTH = 64
+
+export function flattenItems(items: PMItem[], folder = '', depth = 0): Array<{ name: string; request: PMRequest; folder: string }> {
+  if (depth > MAX_NEST_DEPTH) throw new Error('Collection folders nested too deeply')
   const out: Array<{ name: string; request: PMRequest; folder: string }> = []
   for (const item of items) {
     if (item.item) {
-      const sub = flattenItems(item.item, folder ? `${folder}/${item.name ?? ''}` : (item.name ?? ''))
+      const sub = flattenItems(item.item, folder ? `${folder}/${item.name ?? ''}` : (item.name ?? ''), depth + 1)
       out.push(...sub)
     } else if (item.request) {
       out.push({ name: item.name ?? 'Request', request: item.request, folder })
@@ -47,8 +58,13 @@ function resolveUrl(url: string | PMUrl | undefined): string {
   if (url.raw) return url.raw
   const proto = url.protocol ?? 'https'
   const host = (url.host ?? []).join('.')
+  const port = url.port ? `:${url.port}` : ''
   const path = (url.path ?? []).join('/')
-  return `${proto}://${host}/${path}`
+  const query = (url.query ?? [])
+    .filter(q => !q.disabled)
+    .map(q => `${q.key}=${q.value}`)
+    .join('&')
+  return `${proto}://${host}${port}/${path}${query ? `?${query}` : ''}`
 }
 
 function resolveBody(body: PMBody | undefined): string | null {
@@ -125,8 +141,11 @@ export function parsePostmanCollection(json: unknown): PostmanRequest[] {
         if (!h.disabled) headers[h.key] = h.value
       }
       // Bearer auth lives on request.auth, not request.header — apply it here so
-      // authenticated requests import with their Authorization header intact (was 401ing).
-      Object.assign(headers, resolveAuthHeaders(request.auth))
+      // authenticated requests import with their Authorization header intact
+      // (was 401ing). An explicit Authorization header wins over the auth block.
+      for (const [k, v] of Object.entries(resolveAuthHeaders(request.auth))) {
+        if (!headers[k]) headers[k] = v
+      }
       return {
         name,
         method: (request.method ?? 'GET').toUpperCase(),

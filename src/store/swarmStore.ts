@@ -3,7 +3,7 @@ import type { TestConfig, PatternType, TputPoint } from '../lib/types'
 import { hostSwarm, joinSwarm, randomRoomId, type HostHandle, type NodeHandle } from '../lib/swarm/swarmNetwork'
 import { runSwarmSlice, SEQ_BLOCK_WIDTH, type SwarmSampleWindow, type ShareRef } from '../lib/swarm/swarmEngine'
 import { getDurationMs } from '../lib/loadPatterns'
-import { percentile } from '../lib/percentile'
+import { LatencyStats } from '../lib/percentile'
 import { pushTputPoint } from '../lib/tputPoints'
 import type { SwarmMessage, SwarmNodeState } from '../lib/swarm/types'
 
@@ -14,9 +14,11 @@ interface AggStats {
   skipped: number
   codes: Record<number, number>
   latencies: number[]
+  /** streams over every sample — `latencies` is capped and display-only (#88) */
+  stats: LatencyStats
 }
 
-const emptyAgg = (): AggStats => ({ sent: 0, ok: 0, fail: 0, skipped: 0, codes: {}, latencies: [] })
+const emptyAgg = (): AggStats => ({ sent: 0, ok: 0, fail: 0, skipped: 0, codes: {}, latencies: [], stats: new LatencyStats() })
 
 interface SwarmState {
   role: 'idle' | 'host' | 'node'
@@ -71,6 +73,7 @@ function rebalanceHost(get: () => SwarmState): number {
 function mergeWindow(agg: AggStats, w: SwarmSampleWindow): AggStats {
   const codes = { ...agg.codes }
   for (const [k, v] of Object.entries(w.codes)) codes[Number(k)] = (codes[Number(k)] || 0) + v
+  for (const l of w.latencies) agg.stats.add(l)
   return {
     sent: agg.sent + w.sent,
     ok: agg.ok + w.ok,
@@ -78,6 +81,7 @@ function mergeWindow(agg: AggStats, w: SwarmSampleWindow): AggStats {
     skipped: agg.skipped + w.skipped,
     codes,
     latencies: [...agg.latencies, ...w.latencies].slice(-5000),
+    stats: agg.stats,
   }
 }
 
@@ -123,12 +127,19 @@ export const useSwarmStore = create<SwarmState>((set, get) => ({
     if (!hostHandle || !hostCfg || !hostPattern) return
     const cfg = hostCfg
     const pattern = hostPattern
-    const connectedRemote = Object.values(get().nodes).filter(n => n.connected).length
+    // host-self is a synthetic entry from a previous run, not a remote node
+    const connectedRemote = Object.values(get().nodes).filter(n => n.connected && n.nodeId !== 'host-self').length
     const share = 1 / (connectedRemote + 1) // +1 for the host itself
     const totalMs = getDurationMs(pattern, cfg)
     const startedAt = Date.now()
 
-    set({ status: 'running', startedAt, totalMs, progressPct: 0, agg: emptyAgg(), tputPts: [] })
+    lastTputSec = -1
+    tputAccum = 0
+    set(s => {
+      const nodes = { ...s.nodes }
+      delete nodes['host-self']
+      return { status: 'running', startedAt, totalMs, progressPct: 0, agg: emptyAgg(), tputPts: [], nodes }
+    })
     // per-connection sends (not broadcast): each node gets its own disjoint
     // seqBase block so {{seq}}/{{phone}}/{{email}} never collide across nodes
     nextSeqBlock = 1
@@ -142,9 +153,14 @@ export const useSwarmStore = create<SwarmState>((set, get) => ({
       handleIncoming('host-self', { kind: 'sample', nodeId: 'host-self', windowStartMs: w.windowStartMs, windowEndMs: w.windowEndMs, sent: w.sent, ok: w.ok, fail: w.fail, skipped: w.skipped, codes: w.codes, latencies: w.latencies }, set, get)
     }, hostAbort.signal, 0).then(() => {
       set({ status: 'done', progressPct: 100 })
+    }).catch(err => {
+      set({ status: 'error', errorMsg: err instanceof Error ? err.message : 'Swarm run failed' })
+    }).finally(() => {
       hostShareRef = null
+      if (uiTimer) { clearInterval(uiTimer); uiTimer = null }
     })
 
+    if (uiTimer) clearInterval(uiTimer)
     uiTimer = setInterval(() => {
       const el = Date.now() - startedAt
       set({ progressPct: Math.min(100, (el / totalMs) * 100) })
@@ -173,6 +189,9 @@ export const useSwarmStore = create<SwarmState>((set, get) => ({
           }, nodeAbort.signal, msg.seqBase).then(() => {
             // if we were kicked (status already 'error'), don't flip back to 'done'
             set(s => (s.status === 'error' ? {} : { status: 'done', progressPct: 100 }))
+          }).catch(err => {
+            set({ status: 'error', errorMsg: err instanceof Error ? err.message : 'Swarm run failed' })
+          }).finally(() => {
             nodeShareRef = null
           })
         } else if (msg.kind === 'rebalance') {
@@ -286,16 +305,15 @@ function handleIncoming(
 }
 
 export function swarmSummary(agg: AggStats) {
-  const avg = agg.latencies.length ? Math.round(agg.latencies.reduce((a, b) => a + b, 0) / agg.latencies.length) : 0
   return {
     sent: agg.sent,
     ok: agg.ok,
     fail: agg.fail,
     skipped: agg.skipped,
     successRate: agg.sent ? ((agg.ok / agg.sent) * 100).toFixed(1) : '0.0',
-    avg,
-    p95: percentile(agg.latencies, 95),
-    p99: percentile(agg.latencies, 99),
+    avg: agg.stats.avg(),
+    p95: agg.stats.percentile(95),
+    p99: agg.stats.percentile(99),
   }
 }
 
@@ -343,7 +361,7 @@ export function buildSwarmReport(
       avgLatMs: s.avg,
       p95Ms: s.p95,
       p99Ms: s.p99,
-      maxLatMs: agg.latencies.length ? Math.max(...agg.latencies) : 0,
+      maxLatMs: agg.stats.max(),
       nodeCount,
     },
     nodes: nodeEntries.map(n => ({

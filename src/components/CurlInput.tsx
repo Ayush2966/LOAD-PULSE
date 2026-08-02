@@ -50,15 +50,16 @@ export default function CurlInput({ onParsed }: Props) {
 
   return (
     <div>
-      <div className="card-title">cURL Command</div>
+      <h2 className="card-title">cURL Command</h2>
       <textarea
         className="curl-area w-full"
+        aria-label="cURL command"
         placeholder={'curl https://api.example.com/endpoint \\\n  -H "Authorization: Bearer {{token}}" \\\n  -d \'{"key":"{{uuid}}"}\''}
         value={raw}
         onChange={e => handleChange(e.target.value)}
         spellCheck={false}
       />
-      {err && <div className="curl-error">⚠ {err}</div>}
+      {err && <div className="curl-error" role="alert">⚠ {err}</div>}
       {parsed && !err && (
         <div className="mt-8">
           <div className="pill-row">

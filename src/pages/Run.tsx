@@ -1,7 +1,6 @@
 import { useState, useCallback, useEffect } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { useTestStore } from '../store/testStore'
-import { useHistoryStore } from '../store/historyStore'
 import { describeTest } from '../lib/loadPatterns'
 import type { ParsedCurl, PatternType, StepConfig, TestConfig } from '../lib/types'
 
@@ -64,6 +63,7 @@ export default function Run() {
   const [showCriteria, setShowCriteria] = useState(false)
   const [chainSteps, setChainSteps] = useState<ChainStep[]>([])
   const [chainStatus, setChainStatus] = useState<'idle' | 'running' | 'done' | 'error'>('idle')
+  const [chainError, setChainError] = useState('')
   const [chainVars, setChainVars] = useState<Record<string, string>>({})
   const [showChain, setShowChain] = useState(false)
   const [showPostman, setShowPostman] = useState(false)
@@ -72,6 +72,7 @@ export default function Run() {
   // re-renders only when one of them changes — not on every unrelated store
   // write. The heavy children (LatencyChart/ThroughputChart/LogFeed) are
   // memoized, so they redraw only when their own slice gets a fresh reference.
+  // History saves live in the store's stopTest (#55), not in a component effect.
   const { running, status, stats, chartPts, tputPts, logBuf, progressPct, report, thresholdMsg } = useTestStore(
     useShallow(s => ({
       running: s.running, status: s.status, stats: s.stats,
@@ -82,38 +83,13 @@ export default function Run() {
   const startTest = useTestStore(s => s.startTest)
   const stopTest = useTestStore(s => s.stopTest)
   const reset = useTestStore(s => s.reset)
-  const { addRun } = useHistoryStore()
 
   const patch = useCallback((p: Partial<FormState>) => setForm(f => ({ ...f, ...p })), [])
 
   const isDone = status === 'done' || status === 'stopped' || status === 'threshold'
   const isActive = running || isDone
 
-  // Auto-save to history once on completion
-  useEffect(() => {
-    if (isDone && report && report.meta.total > 0) {
-      report.meta.pattern = pattern
-      addRun(report, pattern)
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status])
-
-  // Keyboard shortcuts
-  useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-        e.preventDefault()
-        if (!running && parsed) handleStart()
-      }
-      if (e.key === 'Escape' && running) {
-        stopTest('manual')
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [running, parsed])
-
-  async function handleStart() {
+  const handleStart = useCallback(async () => {
     if (!parsed) return
     reset()
 
@@ -121,12 +97,14 @@ export default function Run() {
     const stepsToRun = chainSteps.filter(s => s.curl.trim())
     if (stepsToRun.length > 0) {
       setChainStatus('running')
+      setChainError('')
       try {
         vars = await runChain(stepsToRun)
         setChainVars(vars)
         setChainStatus('done')
-      } catch {
+      } catch (e) {
         setChainStatus('error')
+        setChainError(e instanceof Error ? e.message : 'Chain step failed')
         return
       }
     }
@@ -141,11 +119,35 @@ export default function Run() {
     }
 
     startTest(buildConfig(patchedParsed, pattern, form), pattern)
-  }
+  }, [parsed, chainSteps, pattern, form, reset, startTest])
+
+  // Keyboard shortcuts — handleStart is a dep so the shortcut never runs a stale config
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault()
+        if (!running && parsed) void handleStart()
+      }
+      if (e.key === 'Escape' && running) {
+        stopTest('manual')
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [running, parsed, handleStart, stopTest])
+
+  // Stop the load generator when the page unmounts — otherwise navigating away
+  // mid-run keeps hitting the target with no visible progress or stop control
+  useEffect(() => () => {
+    const s = useTestStore.getState()
+    if (s.running) s.stopTest('manual')
+  }, [])
 
   const desc = parsed ? describeTest(pattern, buildConfig(parsed, pattern, form), form.steps) : ''
 
   function handlePreset(curl: string) {
+    // keep CurlInput's textarea in sync — same event the Postman import uses
+    window.dispatchEvent(new CustomEvent('loadpulse:setcurl', { detail: curl }))
     try { setParsed(parseCurl(curl)) } catch { /* ignore */ }
   }
 
@@ -156,13 +158,14 @@ export default function Run() {
 
   return (
     <div className="run-page">
+      <h1 className="sr-only">Run a load test</h1>
 
       {/* ── cURL ── */}
       <div className="card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
           <div />
           <button className="btn btn-ghost btn-sm" onClick={() => setShowPostman(true)} title="Import from Postman">
-            📦 Import from Postman
+            <span aria-hidden="true">📦</span> Import from Postman
           </button>
         </div>
         <CurlInput onParsed={setParsed} />
@@ -186,43 +189,43 @@ export default function Run() {
           {pattern === 'constant' && (
             <div className="form-grid-2">
               <div className="form-group">
-                <label className="form-label">Rate</label>
+                <label className="form-label" htmlFor="const-rate">Rate</label>
                 <div className="input-unit">
-                  <input type="number" min={1} value={form.constRate} onChange={ni('constRate')} />
-                  <select value={form.constRateUnit} onChange={ns('constRateUnit')}><option value="s">/ s</option><option value="m">/ min</option></select>
+                  <input id="const-rate" type="number" min={1} value={form.constRate} onChange={ni('constRate')} />
+                  <select aria-label="Rate unit" value={form.constRateUnit} onChange={ns('constRateUnit')}><option value="s">/ s</option><option value="m">/ min</option></select>
                 </div>
               </div>
               <div className="form-group">
-                <label className="form-label">Duration</label>
+                <label className="form-label" htmlFor="const-dur">Duration</label>
                 <div className="input-unit">
-                  <input type="number" min={1} value={form.constDur} onChange={ni('constDur')} />
-                  <select value={form.constDurUnit} onChange={ns('constDurUnit')}><option value="s">s</option><option value="m">min</option></select>
+                  <input id="const-dur" type="number" min={1} value={form.constDur} onChange={ni('constDur')} />
+                  <select aria-label="Duration unit" value={form.constDurUnit} onChange={ns('constDurUnit')}><option value="s">s</option><option value="m">min</option></select>
                 </div>
               </div>
               <div className="form-group">
-                <label className="form-label">Concurrency</label>
-                <input type="number" min={1} max={500} value={form.concur} onChange={ni('concur')} />
+                <label className="form-label" htmlFor="const-concur">Concurrency</label>
+                <input id="const-concur" type="number" min={1} max={500} value={form.concur} onChange={ni('concur')} />
               </div>
               <div className="form-group">
-                <label className="form-label">Timeout (ms)</label>
-                <input type="number" min={100} value={form.timeout} onChange={ni('timeout')} />
+                <label className="form-label" htmlFor="const-timeout">Timeout (ms)</label>
+                <input id="const-timeout" type="number" min={100} value={form.timeout} onChange={ni('timeout')} />
               </div>
             </div>
           )}
 
           {pattern === 'ramp' && (
             <div className="form-grid-2">
-              <div className="form-group"><label className="form-label">Start (req/s)</label><input type="number" min={0} value={form.rampStart} onChange={ni('rampStart')} /></div>
-              <div className="form-group"><label className="form-label">End (req/s)</label><input type="number" min={1} value={form.rampEnd} onChange={ni('rampEnd')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="ramp-start">Start (req/s)</label><input id="ramp-start" type="number" min={0} value={form.rampStart} onChange={ni('rampStart')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="ramp-end">End (req/s)</label><input id="ramp-end" type="number" min={1} value={form.rampEnd} onChange={ni('rampEnd')} /></div>
               <div className="form-group">
-                <label className="form-label">Duration</label>
+                <label className="form-label" htmlFor="ramp-dur">Duration</label>
                 <div className="input-unit">
-                  <input type="number" min={1} value={form.rampDur} onChange={ni('rampDur')} />
-                  <select value={form.rampDurUnit} onChange={ns('rampDurUnit')}><option value="s">s</option><option value="m">min</option></select>
+                  <input id="ramp-dur" type="number" min={1} value={form.rampDur} onChange={ni('rampDur')} />
+                  <select aria-label="Duration unit" value={form.rampDurUnit} onChange={ns('rampDurUnit')}><option value="s">s</option><option value="m">min</option></select>
                 </div>
               </div>
-              <div className="form-group"><label className="form-label">Concurrency</label><input type="number" min={1} value={form.rampConcur} onChange={ni('rampConcur')} /></div>
-              <div className="form-group"><label className="form-label">Timeout (ms)</label><input type="number" min={100} value={form.timeout} onChange={ni('timeout')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="ramp-concur">Concurrency</label><input id="ramp-concur" type="number" min={1} value={form.rampConcur} onChange={ni('rampConcur')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="ramp-timeout">Timeout (ms)</label><input id="ramp-timeout" type="number" min={100} value={form.timeout} onChange={ni('timeout')} /></div>
             </div>
           )}
 
@@ -236,27 +239,27 @@ export default function Run() {
 
           {pattern === 'spike' && (
             <div className="form-grid-2">
-              <div className="form-group"><label className="form-label">Base (req/s)</label><input type="number" min={0} value={form.spikeBase} onChange={ni('spikeBase')} /></div>
-              <div className="form-group"><label className="form-label">Spike (req/s)</label><input type="number" min={1} value={form.spikeRate} onChange={ni('spikeRate')} /></div>
-              <div className="form-group"><label className="form-label">Total dur (s)</label><input type="number" min={10} value={form.spikeDur} onChange={ni('spikeDur')} /></div>
-              <div className="form-group"><label className="form-label">Burst dur (s)</label><input type="number" min={1} value={form.spikeBurst} onChange={ni('spikeBurst')} /></div>
-              <div className="form-group"><label className="form-label">Timeout (ms)</label><input type="number" min={100} value={form.timeout} onChange={ni('timeout')} /></div>
-              <div className="form-group"><label className="form-label">Concurrency</label><input type="number" min={1} value={form.concur} onChange={ni('concur')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="spike-base">Base (req/s)</label><input id="spike-base" type="number" min={0} value={form.spikeBase} onChange={ni('spikeBase')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="spike-rate">Spike (req/s)</label><input id="spike-rate" type="number" min={1} value={form.spikeRate} onChange={ni('spikeRate')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="spike-dur">Total dur (s)</label><input id="spike-dur" type="number" min={10} value={form.spikeDur} onChange={ni('spikeDur')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="spike-burst">Burst dur (s)</label><input id="spike-burst" type="number" min={1} value={form.spikeBurst} onChange={ni('spikeBurst')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="spike-timeout">Timeout (ms)</label><input id="spike-timeout" type="number" min={100} value={form.timeout} onChange={ni('timeout')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="spike-concur">Concurrency</label><input id="spike-concur" type="number" min={1} value={form.concur} onChange={ni('concur')} /></div>
             </div>
           )}
 
           {pattern === 'soak' && (
             <div className="form-grid-2">
-              <div className="form-group"><label className="form-label">Rate (req/s)</label><input type="number" min={1} value={form.soakRate} onChange={ni('soakRate')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="soak-rate">Rate (req/s)</label><input id="soak-rate" type="number" min={1} value={form.soakRate} onChange={ni('soakRate')} /></div>
               <div className="form-group">
-                <label className="form-label">Duration</label>
+                <label className="form-label" htmlFor="soak-dur">Duration</label>
                 <div className="input-unit">
-                  <input type="number" min={1} value={form.soakDur} onChange={ni('soakDur')} />
-                  <select value={form.soakDurUnit} onChange={ns('soakDurUnit')}><option value="s">s</option><option value="m">min</option></select>
+                  <input id="soak-dur" type="number" min={1} value={form.soakDur} onChange={ni('soakDur')} />
+                  <select aria-label="Duration unit" value={form.soakDurUnit} onChange={ns('soakDurUnit')}><option value="s">s</option><option value="m">min</option></select>
                 </div>
               </div>
-              <div className="form-group"><label className="form-label">Concurrency</label><input type="number" min={1} value={form.soakConcur} onChange={ni('soakConcur')} /></div>
-              <div className="form-group"><label className="form-label">Timeout (ms)</label><input type="number" min={100} value={form.timeout} onChange={ni('timeout')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="soak-concur">Concurrency</label><input id="soak-concur" type="number" min={1} value={form.soakConcur} onChange={ni('soakConcur')} /></div>
+              <div className="form-group"><label className="form-label" htmlFor="soak-timeout">Timeout (ms)</label><input id="soak-timeout" type="number" min={100} value={form.timeout} onChange={ni('timeout')} /></div>
             </div>
           )}
 
@@ -264,14 +267,18 @@ export default function Run() {
         </div>
 
         <div className="card config-criteria">
-          <button
-            className="card-title criteria-toggle"
-            onClick={() => setShowCriteria(s => !s)}
-          >
-            Success Criteria <span className="criteria-chevron">{showCriteria ? '▲' : '▼'}</span>
-          </button>
+          <h2 style={{ margin: 0 }}>
+            <button
+              className="card-title criteria-toggle"
+              onClick={() => setShowCriteria(s => !s)}
+              aria-expanded={showCriteria}
+              aria-controls="criteria-panel"
+            >
+              Success Criteria <span className="criteria-chevron" aria-hidden="true">{showCriteria ? '▲' : '▼'}</span>
+            </button>
+          </h2>
           {showCriteria && (
-            <div style={{ marginTop: 12 }}>
+            <div id="criteria-panel" style={{ marginTop: 12 }}>
               <SuccessCriteria cfg={form} set={p => patch(p as Partial<FormState>)} />
             </div>
           )}
@@ -292,9 +299,16 @@ export default function Run() {
 
       {/* ── Request Chaining ── */}
       <div className="card">
-        <button className="card-title criteria-toggle" onClick={() => setShowChain(s => !s)}>
-          Request Chaining <span className="criteria-chevron">{showChain ? '▲' : '▼'}</span>
-        </button>
+        <h2 style={{ margin: 0 }}>
+          <button
+            className="card-title criteria-toggle"
+            onClick={() => setShowChain(s => !s)}
+            aria-expanded={showChain}
+            aria-controls="chain-panel"
+          >
+            Request Chaining <span className="criteria-chevron" aria-hidden="true">{showChain ? '▲' : '▼'}</span>
+          </button>
+        </h2>
         {!showChain && chainSteps.length > 0 && (
           <div style={{ marginTop: 6, fontSize: 11, color: 'var(--text3)' }}>
             {chainSteps.filter(s => s.curl.trim()).length} setup step(s) configured
@@ -302,10 +316,10 @@ export default function Run() {
           </div>
         )}
         {showChain && (
-          <div style={{ marginTop: 12 }}>
+          <div id="chain-panel" style={{ marginTop: 12 }}>
             <ChainBuilder steps={chainSteps} onChange={setChainSteps} />
             {chainStatus === 'running' && (
-              <div style={{ marginTop: 8, fontSize: 12, color: 'var(--accent)' }}>⏳ Running chain steps…</div>
+              <div style={{ marginTop: 8, fontSize: 12, color: 'var(--accent)' }} role="status">⏳ Running chain steps…</div>
             )}
             {chainStatus === 'done' && Object.keys(chainVars).length > 0 && (
               <div style={{ marginTop: 8, fontSize: 11, color: '#2ea043', fontFamily: 'var(--font-mono)' }}>
@@ -313,7 +327,7 @@ export default function Run() {
               </div>
             )}
             {chainStatus === 'error' && (
-              <div style={{ marginTop: 8, fontSize: 12, color: '#f85149' }}>✗ Chain step failed — check the cURL commands</div>
+              <div style={{ marginTop: 8, fontSize: 12, color: '#f85149' }} role="alert">✗ {chainError || 'Chain step failed — check the cURL commands'}</div>
             )}
           </div>
         )}
@@ -349,23 +363,23 @@ export default function Run() {
           {running && (
             <div className="charts-grid">
               <div className="card">
-                <div className="card-title">Latency over time</div>
+                <h2 className="card-title">Latency over time</h2>
                 <LatencyChart points={chartPts} />
               </div>
               <div className="card">
-                <div className="card-title">Throughput (req/s)</div>
+                <h2 className="card-title">Throughput (req/s)</h2>
                 <ThroughputChart points={tputPts} />
               </div>
             </div>
           )}
 
           <div className="card">
-            <div className="card-title">Status distribution</div>
+            <h2 className="card-title">Status distribution</h2>
             <StatusDist codes={stats.codes} total={stats.sent} />
           </div>
 
           <div className="card">
-            <div className="card-title">Request log</div>
+            <h2 className="card-title">Request log</h2>
             <LogFeed entries={logBuf} />
           </div>
         </>

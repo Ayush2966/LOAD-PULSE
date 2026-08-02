@@ -15,7 +15,12 @@ export interface Extractor {
 export type ChainVars = Record<string, string>
 
 async function getNestedValue(obj: unknown, path: string): Promise<string | null> {
-  const parts = path.split('.')
+  // Accept JSONPath-style paths: strip a leading `$`/`$.` and normalize
+  // bracket indices (`items[0]` / `items["key"]`) to dot segments.
+  const normalized = path
+    .replace(/^\$\.?/, '')
+    .replace(/\[(?:'([^']*)'|"([^"]*)"|(\d+))\]/g, (_, sq, dq, idx) => `.${sq ?? dq ?? idx}`)
+  const parts = normalized.split('.').filter(p => p !== '')
   let cur: unknown = obj
   for (const p of parts) {
     if (cur && typeof cur === 'object' && p in (cur as object)) {
@@ -28,10 +33,16 @@ async function getNestedValue(obj: unknown, path: string): Promise<string | null
 export async function runChain(steps: ChainStep[], timeout = 10000): Promise<ChainVars> {
   const vars: ChainVars = {}
 
-  for (const step of steps) {
+  for (const [i, step] of steps.entries()) {
     if (!step.curl.trim()) continue
     let parsed
-    try { parsed = parseCurl(step.curl) } catch { continue }
+    try {
+      parsed = parseCurl(step.curl)
+    } catch (e) {
+      // don't skip silently — an unparsed step means its variables never get
+      // extracted and the real test runs with literal {{chain.*}} placeholders
+      throw new Error(`Chain step ${i + 1}: invalid cURL — ${e instanceof Error ? e.message : String(e)}`)
+    }
 
     const injected = applyVarsWithChain(parsed, vars)
 
@@ -47,16 +58,19 @@ export async function runChain(steps: ChainStep[], timeout = 10000): Promise<Cha
       if (injected.body !== null) init.body = injected.body
 
       const res = await fetch(injected.url, init)
-      clearTimeout(th)
 
+      // Keep the abort timer armed while the body streams in — a server can
+      // send headers fast and then stall the body forever.
       let bodyText = ''
       try { bodyText = await res.text() } catch { /* ignore */ }
 
       let bodyJson: unknown = null
-      try { bodyJson = JSON.parse(bodyText) } catch { /* ignore */ }
+      let bodyParsed = false
+      try { bodyJson = JSON.parse(bodyText); bodyParsed = true } catch { /* ignore */ }
 
       for (const ex of step.extractors) {
-        if (ex.source === 'body' && bodyJson) {
+        // Guard on parse success, not truthiness — a body of 0/false/"" is valid JSON.
+        if (ex.source === 'body' && bodyParsed) {
           const val = await getNestedValue(bodyJson, ex.path)
           if (val !== null) vars[ex.varName] = val
         } else if (ex.source === 'header') {
@@ -65,6 +79,8 @@ export async function runChain(steps: ChainStep[], timeout = 10000): Promise<Cha
         }
       }
     } catch {
+      /* step failed — move on */
+    } finally {
       clearTimeout(th)
     }
   }

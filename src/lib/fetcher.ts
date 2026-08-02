@@ -33,7 +33,15 @@ export async function fireRequest(
   const o = applyVars(opts, varSpace)
   const t0 = Date.now()
   const ctrl = new AbortController()
-  const combined = AbortSignal.any ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal
+  let combined: AbortSignal
+  if (AbortSignal.any) {
+    combined = AbortSignal.any([ctrl.signal, signal])
+  } else {
+    // manual fallback: forward the caller's stop signal into the local controller
+    combined = ctrl.signal
+    if (signal.aborted) ctrl.abort()
+    else signal.addEventListener('abort', () => ctrl.abort(), { once: true })
+  }
   const th = setTimeout(() => ctrl.abort(), timeout)
 
   try {
@@ -56,7 +64,8 @@ export async function fireRequest(
     const codeOk = res.status >= scMin && res.status <= scMax
     const latOk = !latThreshOn || lat <= latThresh
     // A body assertion requires a body that contains the needle; a missing or
-    // unreadable body is a failure, not a vacuous pass.
+    // unreadable body is a failure, not a vacuous pass. Matching runs on the
+    // full text — only the displayed sample below is truncated.
     const bodyOk = !bodyCheckOn || (bodyTxt !== null && bodyTxt.includes(bodyCheck))
     const success = codeOk && latOk && bodyOk
 

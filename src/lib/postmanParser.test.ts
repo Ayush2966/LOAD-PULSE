@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { parsePostmanCollection, requestToCurl } from './postmanParser'
+import { requestToCurl, parsePostmanCollection } from './postmanParser'
 import { parseCurl } from './curlParser'
 
 const collection = (item: unknown) => ({
@@ -8,6 +8,20 @@ const collection = (item: unknown) => ({
 })
 
 describe('parsePostmanCollection', () => {
+  it('flattens nested folders', () => {
+    const reqs = parsePostmanCollection(
+      collection({ name: 'auth', item: [{ name: 'login', request: { method: 'GET', url: 'https://a.test/login' } }] }),
+    )
+    expect(reqs).toHaveLength(1)
+    expect(reqs[0].folder).toBe('auth')
+  })
+
+  it('rejects a collection nested deeper than the recursion cap (#73)', () => {
+    let item: Record<string, unknown> = { name: 'leaf', request: { method: 'GET', url: 'https://a.test/x' } }
+    for (let i = 0; i < 200; i++) item = { name: `f${i}`, item: [item] }
+    expect(() => parsePostmanCollection(collection(item))).toThrow(/nested too deeply/)
+  })
+
   it('imports request-level bearer auth as an Authorization header', () => {
     const [req] = parsePostmanCollection(
       collection({
@@ -38,6 +52,21 @@ describe('parsePostmanCollection', () => {
     expect(req.headers['Authorization']).toBe('Bearer abc123')
   })
 
+  it('does not clobber an explicit Authorization header with auth config', () => {
+    const [req] = parsePostmanCollection(
+      collection({
+        name: 'me',
+        request: {
+          method: 'GET',
+          url: 'https://a.test/me',
+          header: [{ key: 'Authorization', value: 'Basic abc' }],
+          auth: { type: 'bearer', bearer: [{ key: 'token', value: 'T' }] },
+        },
+      }),
+    )
+    expect(req.headers['Authorization']).toBe('Basic abc')
+  })
+
   it('leaves headers untouched when there is no auth', () => {
     const [req] = parsePostmanCollection(
       collection({
@@ -50,6 +79,55 @@ describe('parsePostmanCollection', () => {
       }),
     )
     expect(req.headers).toEqual({ Accept: 'application/json' })
+  })
+})
+
+describe('requestToCurl', () => {
+  it('emits an already-encoded urlencoded body with -d, not --data-urlencode', () => {
+    const curl = requestToCurl({
+      method: 'POST',
+      url: 'https://api.example.com/login',
+      body: {
+        mode: 'urlencoded',
+        urlencoded: [
+          { key: 'user', value: 'a b' },
+          { key: 'pass', value: 'x&y=z' },
+        ],
+      },
+    }, 'Login')
+
+    expect(curl).not.toContain('--data-urlencode')
+    expect(curl).toContain("-d 'user=a%20b&pass=x%26y%3Dz'")
+  })
+
+  it('keeps port and query params when the URL is a structured object without raw', () => {
+    const curl = requestToCurl({
+      method: 'GET',
+      url: {
+        protocol: 'https',
+        host: ['api', 'test'],
+        port: '8443',
+        path: ['search'],
+        query: [
+          { key: 'q', value: 'foo' },
+          { key: 'limit', value: '10' },
+          { key: 'skip', value: 'x', disabled: true },
+        ],
+      },
+    }, 'Search')
+
+    expect(curl).toContain("'https://api.test:8443/search?q=foo&limit=10'")
+  })
+
+  it('escapes single quotes in urlencoded values for shell safety', () => {
+    const curl = requestToCurl({
+      method: 'POST',
+      url: 'https://api.example.com/login',
+      body: { mode: 'urlencoded', urlencoded: [{ key: 'name', value: "O'Brien" }] },
+    }, 'Login')
+
+    const parsed = parseCurl(curl)
+    expect(parsed.body).toBe("name=O'Brien")
   })
 })
 

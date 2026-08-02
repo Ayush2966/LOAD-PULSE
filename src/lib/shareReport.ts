@@ -32,11 +32,32 @@ async function gzip(str: string): Promise<Uint8Array> {
   return new Uint8Array(await new Response(stream).arrayBuffer())
 }
 
-async function gunzip(bytes: Uint8Array): Promise<string> {
+// The token comes from an attacker-controllable URL fragment: cap what we'll
+// even look at, and cap what gzip may inflate to (decompression bomb).
+const MAX_TOKEN_CHARS = 2_000_000
+const MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+
+async function gunzip(bytes: Uint8Array, maxBytes = MAX_DECOMPRESSED_BYTES): Promise<string> {
   // `bytes as BlobPart`: a Uint8Array is a valid BlobPart at runtime; the cast
   // sidesteps TS 6's Uint8Array<ArrayBufferLike> vs BlobPart<ArrayBuffer> generic mismatch.
   const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(new DecompressionStream('gzip'))
-  return new Response(stream).text()
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel()
+      throw new Error('Decompressed payload too large')
+    }
+    chunks.push(value)
+  }
+  const out = new Uint8Array(total)
+  let off = 0
+  for (const c of chunks) { out.set(c, off); off += c.byteLength }
+  return new TextDecoder().decode(out)
 }
 
 export async function encodeReport(payload: SharePayload): Promise<string> {
@@ -44,16 +65,31 @@ export async function encodeReport(payload: SharePayload): Promise<string> {
   return bytesToBase64Url(gz)
 }
 
+// Decoding succeeding doesn't make the payload a report — the viewer reads
+// report.meta.* and report.failures unconditionally, so validate shape here
+// and let the page's "invalid link" UI handle the rest.
+function sanitizeReport(report: unknown): ReportData | null {
+  if (!report || typeof report !== 'object') return null
+  const r = report as ReportData
+  if (!r.meta || typeof r.meta !== 'object' || r.meta.url == null) return null
+  return { ...r, failures: r.failures && typeof r.failures === 'object' ? r.failures : {} }
+}
+
 export async function decodeReport(token: string): Promise<SharePayload | null> {
+  if (token.length > MAX_TOKEN_CHARS) return null
+
   // Current format: URL-safe Base64 of a gzipped SharePayload.
   try {
     const json = await gunzip(base64UrlToBytes(token))
     const obj = JSON.parse(json)
     if (obj && typeof obj === 'object' && 'report' in obj) {
-      return {
-        report: obj.report as ReportData,
-        chartPts: Array.isArray(obj.chartPts) ? obj.chartPts : [],
-        tputPts: Array.isArray(obj.tputPts) ? obj.tputPts : [],
+      const report = sanitizeReport(obj.report)
+      if (report) {
+        return {
+          report,
+          chartPts: Array.isArray(obj.chartPts) ? obj.chartPts : [],
+          tputPts: Array.isArray(obj.tputPts) ? obj.tputPts : [],
+        }
       }
     }
   } catch {
@@ -63,8 +99,8 @@ export async function decodeReport(token: string): Promise<SharePayload | null> 
   // Legacy format: standard Base64 of a bare ReportData (pre-compression links).
   // Kept so old shared URLs still open — they render as summary-only (no series).
   try {
-    const report = JSON.parse(decodeURIComponent(escape(atob(token)))) as ReportData
-    if (report && report.meta) return { report, chartPts: [], tputPts: [] }
+    const report = sanitizeReport(JSON.parse(decodeURIComponent(escape(atob(token)))))
+    if (report) return { report, chartPts: [], tputPts: [] }
   } catch {
     // not decodable
   }
